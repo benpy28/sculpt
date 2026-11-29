@@ -38,14 +38,28 @@ namespace Sculpt.Core.Net
         /// was down to about 10 alive 10 seconds in, bots on neighbouring pads shooting each other on sight). It still
         /// fights back when hurt, and fights anyone who comes within <see cref="BrCalmCloseMetres"/>.
         /// </summary>
-        public double BrCalmSeconds = 45;
+        public double BrCalmSeconds = 75;
         public double BrCalmCloseMetres = 3;
         /// <summary>Battle royale after the opening: the farthest enemy it starts a fight with (unless hurt).</summary>
-        public double BrEngageMetres = 35;
+        public double BrEngageMetres = 28;
         /// <summary>The farthest it can make anyone out.</summary>
         public double SightMetres = 160;
-        /// <summary>Battle royale: how long it holds a spot it roamed to before moving on (seconds, random in between).</summary>
-        public double BrHoldMin = 6, BrHoldMax = 20;
+        /// <summary>Battle royale: how long it holds a spot it roamed to before moving on (seconds, random in between; careful bots up to 1.4x, pushy ones down to 0.6x).</summary>
+        public double BrHoldMin = 8, BrHoldMax = 28;
+        /// <summary>Battle royale temperament spread: each bot gets an aggression between these (0 careful, 1 pushy).</summary>
+        public double BrAggroMin = 0.1, BrAggroMax = 0.95;
+        /// <summary>Battle royale: gunfire this far away tells it there is a fight (third-partying, an enemy's health guess).</summary>
+        public double BrHearFightMetres = 100;
+        /// <summary>Battle royale: longest stay in cover (seconds; a heal under way may run up to 6 s past it), then a
+        /// pause before it takes cover again unless hurt. Cover is for healing and breaking a bad fight, never for camping.</summary>
+        public double BrCoverSeconds = 9, BrCoverCooldownSeconds = 5;
+        /// <summary>Battle royale rotation: walking speed it plans with (m/s, paths wind) and its safety margin, careful bots
+        /// leaving up to the max early, pushy ones the min (seconds before the edge reaches it).</summary>
+        public double BrRotateSpeed = 6.5, BrRotateMarginMin = 8, BrRotateMarginMax = 40;
+        /// <summary>Battle royale: chance to go after a fight it hears (careful .. pushy), and how long it keeps at it.</summary>
+        public double BrThirdPartyMin = 0, BrThirdPartyMax = 0.4, BrThirdPartySeconds = 30;
+        /// <summary>Battle royale: after the calm opening, the fights it starts grow from half range to full over this long.</summary>
+        public double BrSettleSeconds = 240;
 
         public static DuelBotConfig For(BotLevel level)
         {
@@ -70,12 +84,16 @@ namespace Sculpt.Core.Net
     /// map (stairs, ramps, vaults), roams when it knows nothing, hunts where it last saw or heard you, strafes in fights,
     /// and picks pump, SMG or AR by range.
     /// </summary>
-    public sealed class DuelBot : IBotBrain
+    public sealed partial class DuelBot : IBotBrain
     {
         private struct Obs
         {
             public int Tick;
             public bool Seen, Heard, Pinged;
+            /// <summary>It was hit this tick (Heard holds roughly where from).</summary>
+            public bool Hurt;
+            /// <summary>The enemy observed.</summary>
+            public int Id;
             /// <summary>The enemy observed is another bot (battle royale opening: bots leave each other alone).</summary>
             public bool Bot;
             public Vec3d Pos, Vel, HeardPos, PingPos;
@@ -145,6 +163,20 @@ namespace Sculpt.Core.Net
         public int LastPingTick => _pingTick;
         public IReadOnlyList<int> Path => _path;
 
+        /// <summary>For measuring (Tests/BrPerf): what it was walking toward this tick and how its route stood.</summary>
+        public enum GoalKind : byte { None, Fight, Cover, CoverHeal, Storm, Rotate, Ping, LastSeen, ThirdParty, Heard, Loot, Roam, Hold, Countdown }
+        public GoalKind Goal { get; private set; }
+        /// <summary>Why the last route ask got nothing: 0 none, 1 waited for the shared budget, 2 search failed, 3 no spot near the goal.</summary>
+        public int PathNote { get; private set; }
+        public double WishLength { get; private set; }
+        public int PathFails, PathAsks, PathNoSpot;
+        public int PathAt => _pathAt;
+        /// <summary>For measuring: why and how far away it last started a fight, and what it was doing then.</summary>
+        public string EngageWhy = "";
+        public double EngageDist;
+        public GoalKind EngageGoal;
+        public Vec3d GoalPos { get; private set; }
+
         public DuelBot(BotNav nav, DuelBotConfig config = null, int seed = 1)
         {
             Nav = nav ?? throw new ArgumentNullException(nameof(nav));
@@ -154,6 +186,8 @@ namespace Sculpt.Core.Net
             _wobPhase2 = _rng.NextDouble() * 6.283;
             _wobPhase3 = _rng.NextDouble() * 6.283;
             _wobPhase4 = _rng.NextDouble() * 6.283;
+            _tac = new Random(unchecked(seed * 7919 + 17));
+            Aggression = Config.BrAggroMin + _tac.NextDouble() * (Config.BrAggroMax - Config.BrAggroMin);
         }
 
         public bool CountsAsPlayer => true;
@@ -185,6 +219,10 @@ namespace Sculpt.Core.Net
                 _hasRoam = false;
                 _lastDamage = s.Damage;
                 _lastSeenTick = _lastHeardTick = _pingTick = int.MinValue / 2;
+                Doing = Tactic.None;
+                _rotPhase = -2;
+                _rotating = false;
+                Array.Clear(_noise, 0, _noise.Length);
                 _stuckFrom = s.Position;
                 _stuckCheck = tick;
             }
@@ -193,6 +231,13 @@ namespace Sculpt.Core.Net
             Vec3d eye = s.Position + new Vec3d(0, PlayerMovement.EyeOf(s, mc), 0);
             ServerPlayer enemy = FindEnemy(server, me);
             Store(tick, Observe(server, me, enemy, eye));
+            bool brPlay = server.Match.IsBr && server.Match.Phase == MatchPhase.Playing;
+            if (brPlay)
+            {
+                HearGunfire(server, me, tick);
+                SettleRange(server, tick);
+                CheckSecondEnemy(server, me, enemy, eye, tick);
+            }
 
             // ---- What it knows now: what it perceived a reaction time ago.
             Obs p = Recall(tick - Config.ReactionTicks);
@@ -204,20 +249,64 @@ namespace Sculpt.Core.Net
                 p.Seen = false;
                 p.Heard = false;
             }
-            else if (server.Match.IsBr && server.Match.Phase == MatchPhase.Playing && tick - _hurtTick > 4 * SimTime.TicksPerSecond
-                     && !(_engaged && tick - _lastSeenTick < 30 * SimTime.Per60))
+            else if (brPlay)
             {
-                // Later in a battle royale: it picks its fights like a person would, not every enemy it can see across a
-                // field: only those within BrEngageMetres (or anyone who hurt it), and it doesn't go after far-off noise.
-                // (2026-11-27: 32-bot matches were down to a third alive two minutes in, long AR fights at 60-80 m.)
-                if (p.Seen && (p.Pos - s.Position).Length > Config.BrEngageMetres) p.Seen = false;
-                if (p.Heard && (p.HeardPos - s.Position).Length > Config.BrEngageMetres) p.Heard = false;
+                // Later in a battle royale it plays for placement: it picks fights it can win (range, its temperament and
+                // guns, both players' health as far as it can tell), answers anyone who hurt it close by, takes cover from
+                // someone hurting it from far off, and doesn't go after far-off noise. (2026-11-27: 32-bot matches were
+                // down to a third alive two minutes in, long AR fights at 60-80 m.)
+                bool hurtLately = tick - _hurtTick <= 4 * SimTime.TicksPerSecond;
+                bool fighting = _engaged && tick - _lastSeenTick < 30 * SimTime.Per60;
+                double seenAt = p.Seen ? (p.Pos - s.Position).Length : 0;
+                if (p.Seen && !fighting && !hurtLately && !TakeFight(server, me, s, seenAt, p.Id, tick))
+                {
+                    // Placement play: someone it won't take on. Most players get out of their sight and move on the other
+                    // way rather than walk on into them (careful bots nearly always, pushy ones seldom). With every bot
+                    // ignoring each other and carrying on, they met at point blank and the lobby was down to a handful
+                    // by five minutes (2026-11-28).
+                    if (seenAt < 50 && tick >= _avoidRollTick && Doing != Tactic.Cover && !(_rotating && _rotUrgent))
+                    {
+                        _avoidRollTick = tick + 8 * SimTime.TicksPerSecond;
+                        if (_tac.NextDouble() < 1.1 - Aggression)
+                        {
+                            _avoidPos = p.Pos;
+                            _avoidTick = tick;
+                            _hasRoam = false;
+                            if (StartCover(server, s.Position, p.Pos, tick)) AvoidCount++;
+                        }
+                    }
+                    p.Seen = false;
+                }
+                if (p.Seen && hurtLately && !fighting && seenAt > EngageRange(s) + 15) p.Seen = false; // too far to win: cover instead
+                if (p.Heard && (p.HeardPos - s.Position).Length > (hurtLately ? EngageRange(s) : Config.BrEngageMetres)) p.Heard = false;
+                // Footsteps or shots nearby: pushy players go and look, careful ones keep to their own business unless
+                // it is right on top of them (it hunted every noise, so careful bots walked into fights too).
+                // Only the pushiest go and look (2026-11-28: most early deaths were two bots walking to each other's
+                // noise and meeting at pump range); the rest move off the other way, which is what keeps a lobby alive.
+                if (p.Heard && !hurtLately && Aggression < 0.7)
+                {
+                    double heardAt = (p.HeardPos - s.Position).Length;
+                    if (heardAt < 30 && tick >= _avoidRollTick && Doing != Tactic.Cover && !(_rotating && _rotUrgent))
+                    {
+                        _avoidRollTick = tick + 8 * SimTime.TicksPerSecond;
+                        _avoidPos = p.HeardPos;
+                        _avoidTick = tick;
+                        _hasRoam = false;
+                    }
+                    p.Heard = false;
+                }
+                // Hit by someone it can't see or can't reach: get out of their line.
+                if (p.Hurt && !p.Seen && Doing != Tactic.Cover) StartCover(server, s.Position, p.HeardPos, tick);
             }
             if (p.Seen)
             {
                 if (!_engaged)
                 {
                     _engaged = true;
+                    double at = (p.Pos - s.Position).Length;
+                    EngageWhy = tick - _hurtTick <= 4 * SimTime.TicksPerSecond ? "hurt" : at < 6 ? "close" : Calm(server, me, tick) ? "calm" : "chose";
+                    EngageDist = at;
+                    EngageGoal = Goal;
                     _fireOkTick = tick + _rng.Next(Config.FirstShotDelayMaxTicks + 1);
                     _aimHead = _rng.NextDouble() < Config.HeadChance;
                     _aimHeightOffset = (_rng.NextDouble() - 0.5) * 0.35;
@@ -225,6 +314,7 @@ namespace Sculpt.Core.Net
                 _lastSeenPos = p.Pos;
                 _lastSeenVel = p.Vel;
                 _lastSeenTick = p.Tick;
+                _targetId = p.Id;
             }
             else _engaged = false;
             if (p.Heard) { _lastHeardPos = p.HeardPos; _lastHeardTick = p.Tick; }
@@ -232,6 +322,14 @@ namespace Sculpt.Core.Net
 
             bool recentlySeen = tick - _lastSeenTick < 90 * SimTime.Per60;
             double dist = recentlySeen ? (_lastSeenPos - s.Position).Length : 30;
+            if (brPlay)
+            {
+                if (_engaged && Doing != Tactic.Cover && ShouldRetreat(server, me, s, dist, _targetId, tick)) StartCover(server, s.Position, _lastSeenPos, tick);
+                // Cornered in cover (the enemy came close, or keeps hitting it there): fight it out.
+                if (Doing == Tactic.Cover && _engaged && (dist < 9 || tick - _hurtTick < 30 * SimTime.Per60 && (s.Position - _coverSpot).HorizontalLength < 1.5)) EndCover(tick);
+                StepCover(server, s, tick);
+            }
+            else if (Doing != Tactic.None) Doing = Tactic.None;
 
             // ---- Aim.
             double wantYaw = _yaw, wantPitch = 0;
@@ -276,22 +374,57 @@ namespace Sculpt.Core.Net
             Vec3d wish = Vec3d.Zero;
             bool sprint = false, jump = false, crouch = false, punch = false;
             int openDoor = -1;
-            if (_engaged || (recentlySeen && tick - _lastSeenTick < 36 * SimTime.Per60))
-                wish = FightMove(server, s, tick, dist, ref jump);
+            _push = brPlay && _engaged && EnemyHpGuess(server, me, _targetId, tick) < 0.35 && Hp(s, mc) > 0.4;
+            Vec3d rotGoal = default;
+            bool rotate = brPlay && RotateGoal(server, s, tick, out rotGoal);
+            if (brPlay && Doing == Tactic.Cover)
+            {
+                // Into cover (still shooting back while it can see them), then crouch there and heal.
+                if (_coverHealing && !_engaged) { wish = Vec3d.Zero; crouch = true; Goal = GoalKind.CoverHeal; }
+                else
+                {
+                    Goal = GoalKind.Cover;
+                    wish = FollowPath(s, _coverSpot, tick, ref jump, out Vec3d lookAt, out _);
+                    if (!aimEnemy && wish.LengthSquared > 0.01)
+                    {
+                        Vec3d d = lookAt - eye;
+                        wantYaw = Math.Atan2(d.X, d.Z);
+                        wantPitch = 0;
+                        gain = 0.15;
+                    }
+                    sprint = !_engaged && wish.LengthSquared > 0.01;
+                }
+                Unstick(s, tick, wish, ref jump);
+            }
+            else if (_engaged || (recentlySeen && tick - _lastSeenTick < 36 * SimTime.Per60))
+            { wish = FightMove(server, s, tick, dist, ref jump); Goal = GoalKind.Fight; }
             else
             {
                 Vec3d goal;
                 bool br = server.Match.IsBr;
-                // Battle royale: get out of the circle first, whatever else is going on.
-                if (br && StormGoal(server, s, tick, out Vec3d safe)) goal = safe;
+                // Battle royale: get out of the circle first, whatever else is going on; then into the next one in time.
+                if (br && StormGoal(server, s, tick, out Vec3d safe)) { goal = safe; Goal = GoalKind.Storm; }
+                else if (rotate) { goal = rotGoal; Doing = Tactic.Rotate; Goal = GoalKind.Rotate; }
                 // A ping newer than its last sighting: go where it was shown (it still has to find and see them to fight).
-                else if (!recentlySeen && _pingTick > _lastSeenTick && tick - _pingTick < 600 * SimTime.Per60) goal = _pingPos;
-                else if (recentlySeen || tick - _lastSeenTick < 600 * SimTime.Per60) goal = _lastSeenPos;
-                else if (tick - _lastHeardTick < 600 * SimTime.Per60) goal = _lastHeardPos;
+                else if (!recentlySeen && _pingTick > _lastSeenTick && tick - _pingTick < 600 * SimTime.Per60) { goal = _pingPos; Goal = GoalKind.Ping; }
+                // Where it last saw them: in a battle royale only pushy players, or anyone after a hurt enemy while
+                // healthy themselves, go after someone who broke off. Running after every enemy that left was how fights
+                // that had ended turned into deaths (and into third parties for everyone near).
+                else if ((!brPlay || Aggression > 0.7 || EnemyHpGuess(server, me, _targetId, tick) < 0.35 && Hp(s, mc) > 0.6)
+                    && (recentlySeen || tick - _lastSeenTick < 600 * SimTime.Per60)) { goal = _lastSeenPos; Goal = GoalKind.LastSeen; }
+                // Battle royale: a fight it heard and chose to join (third-partying).
+                else if (brPlay && ThirdPartyGoal(server, s, tick, out Vec3d fight)) { goal = fight; Goal = GoalKind.ThirdParty; }
+                else if (tick - _lastHeardTick < 600 * SimTime.Per60) { goal = _lastHeardPos; Goal = GoalKind.Heard; }
                 // Battle royale: loot what is near (chests, a gun it lacks, a better rarity, a utility), else roam inside the circle.
-                else if (br && LootGoal(server, me, s, tick, out Vec3d loot)) goal = loot;
-                else goal = br ? RoamInCircle(server, s.Position, tick) : RoamGoal(s.Position);
-                if (br && server.Match.Phase == MatchPhase.Countdown) goal = s.Position; // waits on its pad
+                else if (br && LootGoal(server, me, s, tick, out Vec3d loot)) { goal = loot; Goal = GoalKind.Loot; }
+                else
+                {
+                    goal = br ? RoamInCircle(server, s.Position, tick) : RoamGoal(s.Position);
+                    Goal = goal.Equals(s.Position) || _shuffling && goal.Equals(_shuffleGoal) ? GoalKind.Hold : GoalKind.Roam;
+                }
+                if (br && server.Match.Phase == MatchPhase.Countdown) { goal = s.Position; Goal = GoalKind.Countdown; } // waits on its pad
+                if (Doing == Tactic.Rotate && !(rotate && goal.Equals(rotGoal))) Doing = Tactic.None;
+                GoalPos = goal;
                 wish = FollowPath(s, goal, tick, ref jump, out Vec3d lookAt, out bool arrived);
                 if (arrived)
                 {
@@ -299,15 +432,26 @@ namespace Sculpt.Core.Net
                     if (goal.Equals(_pingPos)) _pingTick = int.MinValue / 2;
                     else if (goal.Equals(_lastSeenPos)) _lastSeenTick = int.MinValue / 2;
                     else if (goal.Equals(_lastHeardPos)) _lastHeardTick = int.MinValue / 2;
-                    else if (_lootId == 0)
+                    else if (Goal == GoalKind.Roam)
                     {
+                        // Reached its roam point: hold it a while. Only a real arrival starts a hold: "arriving" at the spot
+                        // it is holding (its own feet) used to restart the hold every tick, so a bot with nothing near to
+                        // loot stood in one place for minutes (2026-11-28: half of all bot time in a 32-bot match).
                         _hasRoam = false;
-                        if (br) _holdUntil = tick + (int)((Config.BrHoldMin + _rng.NextDouble() * (Config.BrHoldMax - Config.BrHoldMin)) * SimTime.TicksPerSecond);
+                        if (br) _holdUntil = tick + (int)((Config.BrHoldMin + _rng.NextDouble() * (Config.BrHoldMax - Config.BrHoldMin)) * (1.4 - 0.8 * Aggression) * SimTime.TicksPerSecond);
                     }
                 }
+                if (Goal == GoalKind.Hold && !aimEnemy) LookAround(tick, ref wantYaw, ref wantPitch, ref gain, ref crouch);
                 if (br && _lootId != 0) TakeLoot(server, s, tick, ref cmd);
-                sprint = wish.LengthSquared > 0.01;
-                if (!aimEnemy && wish.LengthSquared > 0.01)
+                // At the end of its route and the item still out of reach (on a ledge or a floor the walking grid doesn't
+                // reach): leave it rather than stand under it until the 25 s give-up.
+                if (br && arrived && Goal == GoalKind.Loot && _lootId != 0)
+                {
+                    Vec3d ld = _lootPos - s.Position;
+                    if (ld.HorizontalLength > 1.7 || Math.Abs(ld.Y) > 1.2) { _lootGaveUp.Add(_lootId); _lootId = 0; }
+                }
+                sprint = wish.LengthSquared > 0.01 && Goal != GoalKind.Hold;
+                if (!aimEnemy && wish.LengthSquared > 0.01 && Goal != GoalKind.Hold)
                 {
                     Vec3d d = lookAt - eye;
                     wantYaw = Math.Atan2(d.X, d.Z);
@@ -337,6 +481,8 @@ namespace Sculpt.Core.Net
                 Unstick(s, tick, wish, ref jump);
             }
             if (tick < _jumpUntil) jump = true;
+            if (tick < _escapeUntil) wish = _escapeDir; // backing off a wall it kept running into
+            WishLength = wish.Length;
 
             // The aim gains are tuned as "share of the error closed per sixtieth of a second": same pull at any tick rate.
             gain = 1 - Math.Pow(1 - Clamp(gain, 0, 1), 1.0 / SimTime.Per60);
@@ -367,7 +513,8 @@ namespace Sculpt.Core.Net
                 fire = err < tol && dTrue < range && !burstPause && s.Weapon.UsedOf(held) < wc.Stats[(int)held].MagSize;
             }
             // ---- Heals: hurt, out of a fight for 2 s and nothing seen, it bandages up like a person would (it keeps walking).
-            int healSlot = !_engaged && tick - _lastSeenTick > 120 * SimTime.Per60 ? HealSlot(s, mc) : -1;
+            // In cover it starts sooner (1 s unseen): that is what it went there for.
+            int healSlot = !_engaged && (tick - _lastSeenTick > 120 * SimTime.Per60 || (_coverHealing && tick - _lastSeenTick > 60 * SimTime.Per60)) ? HealSlot(s, mc) : -1;
             if (healSlot >= 0 && !s.Hand.InSculptMode)
             {
                 Item want = s.Hand.Bag[healSlot];
@@ -429,10 +576,19 @@ namespace Sculpt.Core.Net
             MotorState s = me.State;
             if (s.Damage > _lastDamage) _hurtTick = server.Tick;
             if (s.Damage > _lastDamage && enemy != null)
-                o = Heard(o, enemy.State.Position, 2.0); // hit: it knows roughly where from
+            {
+                // Hit: it knows roughly where from (the damage direction; a person sees the same marker). In a battle
+                // royale that is whoever hit it, not just the nearest enemy.
+                bool br = server.Match.IsBr;
+                ServerPlayer by = br && server.Tick - me.LastHurtTick <= 1 ? server.FindPlayer(me.LastHurtBy) : null;
+                Vec3d from = by != null && !by.State.Dead ? by.State.Position : enemy.State.Position;
+                o = Heard(o, from, br ? 2.0 + (from - s.Position).Length * 0.05 : 2.0);
+                o.Hurt = true;
+            }
             _lastDamage = s.Damage;
             if (enemy == null) return o;
             o.Bot = NetServer.IsBotConnection(enemy.ConnectionId);
+            o.Id = enemy.Id;
             MotorState e = enemy.State;
             double h = PlayerMovement.HeightOf(e, server.Movement);
             o.Height = h;
@@ -458,7 +614,7 @@ namespace Sculpt.Core.Net
             if (!o.Seen)
             {
                 double d = to.Length;
-                if (enemy.Shots.Count > 0 && d < Config.HearShots) o = Heard(o, e.Position, 1.5 + d * 0.04);
+                if (server.Tick - enemy.LastShotTick <= 1 && d < Config.HearShots) o = Heard(o, e.Position, 1.5 + d * 0.04);
                 else if (e.Grounded && e.Velocity.HorizontalLength > 5 && d < Config.HearSteps) o = Heard(o, e.Position, 1.5);
             }
             return o;
@@ -599,6 +755,7 @@ namespace Sculpt.Core.Net
             Vec3d fwd = len > 1e-3 ? to / len : new Vec3d(Math.Sin(_yaw), 0, Math.Cos(_yaw));
             Vec3d side = new Vec3d(fwd.Z, 0, -fwd.X) * _strafe;
             double pref = WantGun == Weapon.Pump ? 4 : WantGun == Weapon.Smg ? 9 : 18;
+            if (_push) pref = Math.Max(3, pref * 0.5); // battle royale: they're nearly down, close in
             Vec3d wish = side;
             if (dist > pref + 5)
             {
@@ -684,6 +841,38 @@ namespace Sculpt.Core.Net
         private const double LegMetres = 60;
         private bool _partial;
 
+        /// <summary>
+        /// The walking-grid spot to start a route from: the nearest one, unless a wall stands between the bot and it (a
+        /// bot pressed against a wall could be matched to the spot on its far side, then pushed into the wall for good:
+        /// 2026-11-28, until the circle killed it). Then the nearest spot it can step to directly.
+        /// </summary>
+        private int StartNode(Vec3d feet)
+        {
+            int a = Nav.Nearest(feet);
+            if (a < 0 || _server == null || StepClear(_server.Grid, feet, Nav.Feet(a))) return a;
+            for (int k = 0; k < 8; k++)
+            {
+                double ang = k * Math.PI / 4;
+                int n = Nav.Nearest(new Vec3d(feet.X + Math.Sin(ang) * 0.75, feet.Y, feet.Z + Math.Cos(ang) * 0.75), 1);
+                if (n >= 0 && n != a && StepClear(_server.Grid, feet, Nav.Feet(n))) return n;
+            }
+            return a;
+        }
+
+        /// <summary>Nothing solid in a standing body's way (above a step) between two nearby spots.</summary>
+        private static bool StepClear(ITerrain t, Vec3d from, Vec3d to)
+        {
+            double y = Math.Max(from.Y, to.Y);
+            for (int i = 1; i <= 2; i++)
+            {
+                Vec3d p = from + (to - from).WithY(0) * (i / 2.0);
+                if (t.BoxOverlapsSolid(new Aabb(new Vec3d(p.X - 0.3, y + 0.55, p.Z - 0.3), new Vec3d(p.X + 0.3, y + 1.6, p.Z + 0.3)))) return false;
+            }
+            return true;
+        }
+        private int _pathWaitSince = int.MinValue / 2, _failRun, _legNode = -1;
+        private Vec3d _legGoal;
+
         private Vec3d FollowPath(in MotorState s, Vec3d goal, int tick, ref bool jump, out Vec3d lookAt, out bool arrived)
         {
             arrived = false;
@@ -698,8 +887,19 @@ namespace Sculpt.Core.Net
                 if ((next - feet).HorizontalLength > 4 || feet.Y < next.Y - 2.2) replan = true; // fell off or got pushed
             }
             double far = (goal - feet).HorizontalLength;
-            if (replan && tick - _pathTick >= 15 * SimTime.Per60 && (_server == null || _server.BotPathsThisTick < _server.BotPathsPerTick))
+            // Bots share a small search budget per tick and are served in a fixed order, so one late in the order could
+            // wait for minutes while earlier bots kept asking (2026-11-28: bots stuck in a pit or rotating blind for 3 min).
+            // A bot that has waited a quarter second may go over the budget by two.
+            if (!replan) _pathWaitSince = int.MinValue / 2;
+            else if (_pathWaitSince == int.MinValue / 2) _pathWaitSince = tick;
+            int budget = _server == null ? int.MaxValue : _server.BotPathsPerTick + (tick - _pathWaitSince >= 30 * SimTime.Per60 ? 2 : 0);
+            bool mayAsk = tick - _pathTick >= 15 * SimTime.Per60 && (_server == null || _server.BotPathsThisTick < budget);
+            if (replan && !mayAsk) PathNote = 1;
+            if (replan && mayAsk)
             {
+                _pathWaitSince = int.MinValue / 2;
+                PathAsks++;
+                PathNote = 0;
                 if (_server != null) _server.BotPathsThisTick++;
                 _pathTick = tick;
                 _pathGoal = goal;
@@ -707,28 +907,76 @@ namespace Sculpt.Core.Net
                 // A far goal (across the battle royale map: the circle, a roam point) is reached in legs of up to
                 // LegMetres: one search over the whole map would give up before it got there (the search is capped).
                 _partial = false;
-                int a = Nav.Nearest(feet), b = -1;
+                int a = StartNode(feet), b = -1;
+                // Several searches in a row found nothing: the spot it was matched to may be a dead end (a sill, a ledge,
+                // a corner). Start from a spot a step or two away instead.
+                if (_failRun >= 3)
+                {
+                    double ang = _rng.NextDouble() * Math.PI * 2;
+                    int alt = Nav.Nearest(new Vec3d(feet.X + Math.Sin(ang) * 1.5, feet.Y, feet.Z + Math.Cos(ang) * 1.5), 2);
+                    if (alt >= 0) a = alt;
+                }
+                bool found = false;
                 if (far > LegMetres)
                 {
+                    // Up to three tries, nearer each time. A leg's end at the bot's own height (not a roof over the
+                    // spot: one a 280 m walk round ran past the search cap every time, and the bot stood jumping at a
+                    // building corner until the circle came, 2026-11-28), in its own area (not a sealed room).
                     Vec3d dir = (goal - feet).WithY(0) / far;
-                    for (double leg = LegMetres; leg >= 20 && b < 0; leg -= 10)
+                    int tries = 0;
+                    // Keep the leg it is walking until it gets there: a fresh leg end every re-plan could fall on the
+                    // other side of a building, and it ran back and forth between two routes until the circle caught it.
+                    if (_legNode >= 0 && (goal - _legGoal).HorizontalLength < 30 && (Nav.Feet(_legNode) - feet).HorizontalLength > 6
+                        && Nav.SameArea(a, _legNode))
                     {
-                        b = Nav.Nearest(new Vec3d(feet.X + dir.X * leg, 0, feet.Z + dir.Z * leg), 8);
-                        if (!Nav.SameArea(a, b)) b = -1; // inside a sealed room: try nearer
+                        tries++;
+                        b = _legNode;
+                        found = Nav.FindPath(a, b, _path);
                     }
-                    _partial = b >= 0;
+                    for (double leg = LegMetres; leg >= 20 && !found && tries < 3; leg -= 10)
+                    {
+                        b = Nav.Nearest(new Vec3d(feet.X + dir.X * leg, feet.Y, feet.Z + dir.Z * leg), 8);
+                        if (!Nav.SameArea(a, b) || Nav.Feet(b).Y - feet.Y > 3.5 && leg > 20) { b = -1; continue; } // down from upstairs is fine
+                        if (tries > 0)
+                        {
+                            // Another search costs another share of this tick's budget; past it, try again next time.
+                            if (_server != null && _server.BotPathsThisTick >= budget) break;
+                            if (_server != null) _server.BotPathsThisTick++;
+                            PathAsks++;
+                        }
+                        tries++;
+                        found = Nav.FindPath(a, b, _path);
+                    }
+                    _partial = found;
+                    if (found) { _legNode = b; _legGoal = goal; } else _legNode = -1;
                 }
-                if (b < 0) b = Nav.Nearest(goal, 6);
-                if (!Nav.FindPath(a, b, _path))
+                else _legNode = -1;
+                if (!found && far <= LegMetres)
                 {
+                    b = Nav.Nearest(goal, 6);
+                    found = Nav.FindPath(a, b, _path);
+                }
+                // Loot whose walk round is far longer than it looks (the other side of a long wall, up a tower): not worth it.
+                if (found && !_partial && _lootId != 0 && goal.Equals(_lootPos) && _path.Count * Nav.Cell > 2.5 * far + 25)
+                {
+                    _lootGaveUp.Add(_lootId);
+                    _lootId = 0;
+                }
+                _failRun = found ? 0 : _failRun + 1;
+                if (!found)
+                {
+                    PathFails++;
+                    PathNote = a < 0 || b < 0 ? 3 : 2;
+                    if (PathNote == 3) PathNoSpot++;
                     _path.Clear();
                     _partial = false;
+                    _hasRoam = false; // unreachable (or a long way round): pick another roam point
                     if (far <= LegMetres)
                     {
-                        _hasRoam = false; // unreachable: pick something else
                         if (goal.Equals(_lastSeenPos)) _lastSeenTick = int.MinValue / 2;
                         if (goal.Equals(_lastHeardPos)) _lastHeardTick = int.MinValue / 2;
                         if (goal.Equals(_pingPos)) _pingTick = int.MinValue / 2;
+                        if (_lootId != 0 && goal.Equals(_lootPos)) { _lootGaveUp.Add(_lootId); _lootId = 0; } // can't get there: other loot
                     }
                 }
             }
@@ -738,7 +986,8 @@ namespace Sculpt.Core.Net
                 else if (_path.Count > 0) _path.Clear(); // the end of a leg: plan the next one
                 // No path yet (or none found) to a far goal: head straight for it rather than stand still (a bot stuck
                 // upstairs in the circle used to wait there until it died).
-                if (!arrived && far > LegMetres) return (goal - feet).WithY(0) / far;
+                // Same while it waits its turn for a route search (bots share a budget): a person doesn't stop to think.
+                if (!arrived && (far > LegMetres || PathNote == 1 && far > 1.2)) return (goal - feet).WithY(0) / far;
                 return Vec3d.Zero;
             }
 
@@ -757,6 +1006,15 @@ namespace Sculpt.Core.Net
             int look = Math.Min(_path.Count - 1, _pathAt + 3);
             lookAt = Nav.Feet(_path[look]) + new Vec3d(0, 1.6, 0);
             Vec3d d = (tp - feet).WithY(0);
+            // Right above (or below) the next spot but not on it: standing on the lip of a drop, held up by the edge of
+            // the floor under one side of its box. Keep going the way the route runs so it steps off (it used to aim at
+            // the spot straight below its own feet and stand on a roof edge until the circle killed it).
+            if (d.Length < 0.35 && Math.Abs(tp.Y - feet.Y) >= 0.9 && _pathAt > 0)
+            {
+                Vec3d run = (tp - Nav.Feet(_path[_pathAt - 1])).WithY(0);
+                if (run.Length < 0.1 && _pathAt + 1 < _path.Count) run = (Nav.Feet(_path[_pathAt + 1]) - tp).WithY(0);
+                if (run.Length > 0.1) d = run;
+            }
             if (_pathAt == _path.Count - 1 && d.Length < 0.4)
             {
                 if (_partial) { _path.Clear(); return (goal - feet).WithY(0) / Math.Max(1e-6, far); } // next leg
@@ -869,6 +1127,10 @@ namespace Sculpt.Core.Net
                     if (_lootGaveUp.Contains(g.Id) || !Wants(g, bag)) continue;
                     Vec3d d = g.Position - s.Position;
                     double d2 = d.X * d.X + d.Z * d.Z + 4 * d.Y * d.Y; // another floor is further than it looks
+                    // What it is already heading for counts as nearer (to about 63 m): a route that first leads away
+                    // took it past 45 m, it dropped the loot, turned round, came back in range and took it up again,
+                    // running back and forth on one spot (2026-11-28).
+                    if (g.Id == _lootId) d2 *= 0.5;
                     if (d2 >= bestD) continue;
                     if (server.InStorm(g.Position)) continue;
                     if (Contested(server, me, g, tick, calm)) continue;
@@ -925,19 +1187,47 @@ namespace Sculpt.Core.Net
             // Like a person playing a battle royale (2026-11-27): it holds a spot for a while, then moves on a short way,
             // drifting toward the middle of the circle, instead of crossing the map to random points (32 bots doing that
             // met each other constantly and the lobby was down to a handful three minutes in).
-            if (!_hasRoam && tick < _holdUntil) return from;
+            if (!_hasRoam && tick < _holdUntil)
+            {
+                // Holding: now and then it shifts a few steps (a new angle, out of a line it has been standing in),
+                // like a person waiting out a spot, rather than standing on one tile.
+                if (tick >= _shuffleTick)
+                {
+                    _shuffleTick = tick + (int)((4 + _rng.NextDouble() * 6) * SimTime.TicksPerSecond);
+                    _shuffling = false;
+                    double ang = _rng.NextDouble() * Math.PI * 2, d = 2 + _rng.NextDouble() * 3;
+                    int here = Nav.Nearest(from), node = Nav.Nearest(new Vec3d(from.X + Math.Sin(ang) * d, from.Y, from.Z + Math.Cos(ang) * d), 1);
+                    if (node >= 0 && Nav.SameArea(here, node) && Nav.Nodes[node].Open >= 4 && Math.Abs(Nav.Feet(node).Y - from.Y) < 1)
+                    {
+                        _shuffleGoal = Nav.Feet(node);
+                        _shuffling = true;
+                    }
+                }
+                return _shuffling ? _shuffleGoal : from;
+            }
+            _shuffling = false;
             _circleRoamTick = tick;
             for (int k = 0; k < 12; k++)
             {
-                double a = _rng.NextDouble() * Math.PI * 2, d = 25 + _rng.NextDouble() * 45;
+                double a = _rng.NextDouble() * Math.PI * 2, d = 20 + _rng.NextDouble() * (20 + 35 * Aggression); // careful bots move on a shorter way
                 double x = from.X + Math.Sin(a) * d, z = from.Z + Math.Cos(a) * d;
-                x += (cx - x) * 0.3;
-                z += (cz - z) * 0.3;
+                // Drift toward the middle: pushy bots head in, careful ones keep to the quieter edges of the circle (all of
+                // them pulling in 30% each move packed the lobby into the middle and made the middle minutes a brawl).
+                double pull = 0.06 + 0.24 * Aggression;
+                x += (cx - x) * pull;
+                z += (cz - z) * pull;
                 double fx = x - cx, fz = z - cz, lim = r * 0.8;
                 double fd = Math.Sqrt(fx * fx + fz * fz);
                 if (fd > lim && fd > 1e-6) { x = cx + fx / fd * lim; z = cz + fz / fd * lim; }
-                int node = Nav.Nearest(new Vec3d(x, 0, z), 6);
-                if (node < 0 || Nav.Nodes[node].Open < 8) continue;
+                int node = Nav.Nearest(new Vec3d(x, from.Y, z), 6);
+                // Open ground near its own level, not a roof it would need a long way round to reach.
+                if (node < 0 || Nav.Nodes[node].Open < 8 || Nav.Feet(node).Y - from.Y > 4) continue;
+                // Slipped away from someone lately: not back toward them.
+                if (k < 9 && tick - _avoidTick < 30 * SimTime.TicksPerSecond)
+                {
+                    Vec3d to = (Nav.Feet(node) - from).WithY(0), away = (_avoidPos - from).WithY(0);
+                    if (to.Length > 1 && away.Length > 1 && to.Dot(away) / (to.Length * away.Length) > 0.2) continue;
+                }
                 _roamGoal = Nav.Feet(node);
                 _hasRoam = true;
                 return _roamGoal;
@@ -947,7 +1237,38 @@ namespace Sculpt.Core.Net
             return _roamGoal;
         }
 
-        private int _holdUntil = int.MinValue / 2;
+        private int _holdUntil = int.MinValue / 2, _shuffleTick = int.MinValue / 2, _escapeUntil = int.MinValue / 2;
+        private Vec3d _escapeDir;
+        private bool _shuffling;
+        private Vec3d _shuffleGoal;
+        private int _avoidRollTick = int.MinValue / 2, _avoidTick = int.MinValue / 2;
+        private Vec3d _avoidPos;
+        /// <summary>For measuring: enemies it chose to slip away from (Tests/BrPerf).</summary>
+        public int AvoidCount;
+        private int _lookUntil = int.MinValue / 2;
+        private double _lookYaw, _lookPitch;
+        private bool _holdCrouch;
+
+        /// <summary>
+        /// Holding a spot like a person: it checks the angles (a new heading every 1-3 s, mostly ahead and to the sides,
+        /// sometimes behind) and careful bots crouch, instead of staring at one wall.
+        /// </summary>
+        private void LookAround(int tick, ref double wantYaw, ref double wantPitch, ref double gain, ref bool crouch)
+        {
+            if (tick >= _lookUntil)
+            {
+                _lookUntil = tick + (int)((1.0 + _rng.NextDouble() * 2.0) * SimTime.TicksPerSecond);
+                double turn = _rng.NextDouble() < 0.2 ? Math.PI * (0.7 + _rng.NextDouble() * 0.3) : (_rng.NextDouble() - 0.5) * 2.2;
+                _lookYaw = Wrap(_yaw + (_rng.NextDouble() < 0.5 ? turn : -turn));
+                _lookPitch = (_rng.NextDouble() - 0.6) * 10;
+                _holdCrouch = _rng.NextDouble() < 0.6 * (1 - Aggression);
+            }
+            wantYaw = _lookYaw;
+            wantPitch = _lookPitch;
+            gain = 0.1;
+            crouch = _holdCrouch;
+        }
+        private bool _push;
 
         private void Unstick(in MotorState s, int tick, Vec3d wish, ref bool jump)
         {
@@ -959,9 +1280,23 @@ namespace Sculpt.Core.Net
             if (!stuck) { _stuckCount = 0; return; }
             _stuckCount++;
             _jumpUntil = tick + 2 * SimTime.Per60;
+            if (_stuckCount >= 2)
+            {
+                // Jumping didn't help: back off the way it came (turned a little either way) for most of a second, then
+                // plan again from there.
+                double ang = Math.Atan2(-wish.X, -wish.Z) + (_rng.NextDouble() - 0.5) * 2.0;
+                _escapeDir = new Vec3d(Math.Sin(ang), 0, Math.Cos(ang));
+                _escapeUntil = tick + 50 * SimTime.Per60;
+            }
             _pathTick = int.MinValue / 2; // re-plan from here
             _path.Clear();
-            if (_stuckCount >= 3) { _hasRoam = false; _lastSeenTick = _lastHeardTick = int.MinValue / 2; _stuckCount = 0; }
+            if (_stuckCount >= 3)
+            {
+                _hasRoam = false;
+                _lastSeenTick = _lastHeardTick = int.MinValue / 2;
+                _stuckCount = 0;
+                if (_lootId != 0) { _lootGaveUp.Add(_lootId); _lootId = 0; } // stuck on the way to it (1.5 s x 3): other loot
+            }
         }
 
         // ================================================================ Helpers
