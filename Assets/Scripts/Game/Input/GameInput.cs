@@ -28,8 +28,10 @@ namespace Sculpt.Game.Input
         public readonly InputAction Aim;
         public readonly InputAction Reload;
         public readonly InputAction LastWeapon;
-        /// <summary>Interact (E): pick up the item you aim at; hold to drop the held item.</summary>
+        /// <summary>Interact (E): pick up the item you aim at, open a chest, open or shut a door.</summary>
         public readonly InputAction Interact;
+        /// <summary>Drop (G): drops the held item (Ben 2026-11-29: its own key, so opening a chest never drops your gun).</summary>
+        public readonly InputAction Drop;
         /// <summary>Punch (F): its own bind, not a hotbar item (Ben 2026-11-21).</summary>
         public readonly InputAction Punch;
         /// <summary>Inventory screen (I): drag slots to sort them by hand (Ben 2026-11-26).</summary>
@@ -94,7 +96,8 @@ namespace Sculpt.Game.Input
             for (int i = 0; i < 5; i++) Hotbar[i] = Player.AddAction($"{names[i]} ({i + 1})", InputActionType.Button, "<Keyboard>/" + keys[i]);
             LastWeapon = Player.AddAction("Last Weapon", InputActionType.Button);
             LastWeapon.AddBinding(""); // unbound by default; the empty slot is there so it can be bound in the menu
-            Interact = Player.AddAction("Interact (pick up, hold to drop)", InputActionType.Button, "<Keyboard>/e");
+            Interact = Player.AddAction(InteractName, InputActionType.Button, "<Keyboard>/e");
+            Drop = Player.AddAction("Drop held item", InputActionType.Button, "<Keyboard>/g");
             Punch = Player.AddAction("Punch", InputActionType.Button, "<Keyboard>/f");
             Inventory = Player.AddAction("Inventory (sort slots)", InputActionType.Button, "<Keyboard>/i");
             SculptToggle = Player.AddAction("Sculpt Mode", InputActionType.Button, "<Keyboard>/q");
@@ -141,6 +144,8 @@ namespace Sculpt.Game.Input
             Player.Enable();
             if (DevBuild) Dev.Enable();
         }
+
+        private const string InteractName = "Interact (pick up, open)", OldInteractName = "Interact (pick up, hold to drop)";
 
         public Context ContextOf(InputAction a)
         {
@@ -210,6 +215,7 @@ namespace Sculpt.Game.Input
                 if (e == null) continue;
                 if (Sculpt.Core.Settings.BindIds.TryParse(e.id, out string name, out int index))
                 {
+                    if (name == OldInteractName) name = InteractName; // renamed 2026-12-02 (drop got its own key): keep a rebind
                     InputAction a = null;
                     foreach (InputAction x in map.actions) if (x.name == name) { a = x; break; }
                     if (a == null || index >= a.bindings.Count || a.bindings[index].isComposite) continue; // a bind this build doesn't have

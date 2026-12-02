@@ -61,14 +61,14 @@ namespace Sculpt.Game.Config
         [Range(0.2f, 1.2f)] public float pistolHitRadius = 0.4f;
         [Range(0.2f, 1.2f)] public float punchHitRadius = 0.5f;
 
-        [Header("Items (pick up: interact on an item; drop: hold interact)")]
+        [Header("Items (pick up or open: interact on an item; drop: the drop key)")]
         [Min(0)] public int grenadeCarry = 2;
         [Tooltip("Pickup reach from the eye, metres.")]
         [Min(0.5f)] public float pickupReach = 2.5f;
         [Tooltip("How close to the crosshair an item must be to count as aimed at, degrees.")]
         [Range(5f, 60f)] public float pickupConeDegrees = 25f;
-        [Tooltip("Hold interact this long (seconds) while not aiming at an item to drop what you hold.")]
-        [Range(0.1f, 1.5f)] public float dropHoldSeconds = 0.3f;
+        [Tooltip("Walking over bandages or first-aid kits picks them up (tops up your stack or fills a free slot; never a swap).")]
+        public bool autoPickupHeals = true;
         [Min(1)] public int maxGroundItems = 64;
 
         [Header("Grenades (own: no damage, big push; enemy: damage, smaller push)")]
@@ -211,7 +211,7 @@ namespace Sculpt.Game.Config
             items.GrenadeCarry = grenadeCarry;
             items.Reach = pickupReach;
             items.AimConeDegrees = pickupConeDegrees;
-            items.DropHoldTicks = Mathf.Max(1, Mathf.RoundToInt(dropHoldSeconds * SimTime.TicksPerSecond));
+            items.AutoPickupHeals = autoPickupHeals;
             items.MaxGroundItems = maxGroundItems;
             GrenadeConfig g = items.Grenade;
             g.ThrowSpeed = grenadeThrowSpeed;

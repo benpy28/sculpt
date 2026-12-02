@@ -100,19 +100,16 @@ namespace Sculpt.Game.Player
             _swapA = (byte)a;
             _swapB = (byte)b;
         }
-        /// <summary>0..1 progress of a held interact key toward dropping the held item (0 when not holding).</summary>
-        public float DropHold { get; private set; }
         public string InteractKeyName => UI.SculptHud.Key(_input.Interact);
         public string AimKeyName => UI.SculptHud.Key(_input.Aim);
         public string FireKeyName => UI.SculptHud.Key(_input.Fire);
-        private bool _pickupLatch, _dropLatch, _holdForDrop, _doorLatch, _doorOpen;
+        private bool _pickupLatch, _dropLatch, _doorLatch, _doorOpen;
         private int _doorTile;
         /// <summary>The door leaf under the crosshair within reach (open or shut), or -1: interact opens or shuts it.</summary>
         public int DoorTarget { get; private set; } = -1;
         /// <summary>Is <see cref="DoorTarget"/> open now (in your view)?</summary>
         public bool DoorTargetOpen => DoorTarget >= 0 && Net.Walls != null && DoorRules.IsOpen(Net.Walls, DoorTarget);
         private int _pickupId;
-        private float _holdStart;
 
         /// <summary>Right mouse zoom (hold or toggle) while a gun is out. The camera scales the FOV by the gun's AimFovScale.</summary>
         public bool Zoomed { get; private set; }
@@ -279,14 +276,15 @@ namespace Sculpt.Game.Player
         }
 
         /// <summary>
-        /// Interact key (E): pressed while aiming at an item picks it up (the server decides, the prompt shows what will
-        /// happen); held for <see cref="ItemConfig.DropHoldTicks"/> while not aiming at one drops the held item.
+        /// Interact key (E): pressed while aiming at an item picks it up or opens the chest (the server decides, the prompt
+        /// shows what will happen), else opens or shuts the door you aim at. The drop key (G) drops the held item: its own
+        /// key since 2026-12-02 (Ben: a missed chest press held a moment too long dropped his gun).
         /// </summary>
         private void UpdateItems()
         {
             PickTarget = -1;
             DoorTarget = -1;
-            if (!Net.Joined || State.Dead) { _holdForDrop = false; DropHold = 0; return; }
+            if (!Net.Joined || State.Dead) return;
             int i = ItemRules.FindTarget(Net.Items, Net.Grid, SimEye, LookDir, _cfg.Items);
             if (i >= 0)
             {
@@ -300,7 +298,6 @@ namespace Sculpt.Game.Player
                 if (PickTarget >= 0)
                 {
                     if (PickPlan.Allowed) { _pickupLatch = true; _pickupId = Net.Items[PickTarget].Id; }
-                    _holdForDrop = false;
                 }
                 else if (DoorTarget >= 0)
                 {
@@ -308,20 +305,10 @@ namespace Sculpt.Game.Player
                     _doorLatch = true;
                     _doorTile = DoorTarget;
                     _doorOpen = !DoorTargetOpen;
-                    _holdForDrop = false;
                 }
-                else { _holdForDrop = true; _holdStart = Time.unscaledTime; }
             }
-            if (_holdForDrop && (!active || !_input.Interact.IsPressed() || State.Hand.HeldItem == Item.None || State.Hand.InSculptMode))
-                _holdForDrop = false;
-            DropHold = 0;
-            if (!_holdForDrop) return;
-            float need = _cfg.Items.DropHoldTicks / (float)SimTime.TicksPerSecond;
-            DropHold = Mathf.Clamp01((Time.unscaledTime - _holdStart) / Mathf.Max(0.01f, need));
-            if (DropHold < 1f) return;
-            _dropLatch = true;
-            _holdForDrop = false;
-            DropHold = 0;
+            if (active && _input.Drop.WasPressedThisFrame() && State.Hand.HeldItem != Item.None && !State.Hand.InSculptMode)
+                _dropLatch = true;
         }
 
         /// <summary>

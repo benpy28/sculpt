@@ -495,6 +495,7 @@ namespace Sculpt.Core.Net
                 if (p.BrLoadout && !p.State.Dead) { GiveBrLoadout(p); p.BrLoadout = false; }
                 if (!wasDead && p.State.Dead) OnKilled(p, 0, DamageSource.Fall, false);
                 if (!p.State.Dead && (cmd.Hand.Pickup || cmd.Hand.Drop)) HandleItems(p, cmd);
+                if (!p.State.Dead && (Tick + p.Id) % Math.Max(1, Movement.Items.AutoPickupEveryTicks) == 0) AutoPickup(p);
                 if (cmd.Hand.Heal) HandleHeal(p, cmd);
                 if (cmd.Hand.Door && !p.State.Dead) HandleDoor(p, cmd);
                 if (p.DeferredLock != int.MinValue)
@@ -592,6 +593,17 @@ namespace Sculpt.Core.Net
             }
             else if (cmd.Hand.Drop && ItemRules.TryDrop(ref p.State, Items, Grid, cmd.Move.Yaw, p.Id, Tick, Movement))
                 ItemActions.Add(new KeyValuePair<int, PickupResult>(p.Id, PickupResult.Ok));
+        }
+
+        /// <summary>Heals walked over are picked up without a press (<see cref="ItemConfig.AutoPickupHeals"/>).</summary>
+        private void AutoPickup(ServerPlayer p)
+        {
+            int id = ItemRules.FindAutoPickup(p.State, Items, p.Id, Tick, Movement, p.Prefs);
+            if (id < 0) return;
+            // Line of sight from the chest (the item lies at the feet: an eye ray down a slope could graze the ground).
+            Vec3d chest = p.State.Position + new Vec3d(0, PlayerMovement.HeightOf(p.State, Movement) * 0.5, 0);
+            PickupResult r = ItemRules.TryPickup(ref p.State, Items, id, Grid, chest, p.Id, Tick, Movement, p.Prefs);
+            if (r == PickupResult.Ok) ItemActions.Add(new KeyValuePair<int, PickupResult>(p.Id, r));
         }
 
         private readonly Dictionary<int, GroundItem> _itemsSent = new Dictionary<int, GroundItem>();

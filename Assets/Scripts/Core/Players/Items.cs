@@ -318,8 +318,16 @@ namespace Sculpt.Core
         public double AimConeDegrees = 25;
         /// <summary>The server accepts a pickup up to this much further than <see cref="Reach"/> (prediction drift).</summary>
         public double ServerReachSlack = 0.75;
-        /// <summary>Hold the interact key this long (not aiming at an item) to drop the held item.</summary>
-        public int DropHoldTicks = 18 * SimTime.Per60;
+        /// <summary>
+        /// Walking over bandages or first-aid kits picks them up without a press (Ben 2026-11-29: "auto-pick up heals
+        /// like a medkit when walking over them even if already holding one"): they top up the stack you carry, or go
+        /// into a free slot. Never a swap, and never an item you dropped yourself (press interact for those).
+        /// </summary>
+        public bool AutoPickupHeals = true;
+        /// <summary>How far past the edge of your body (horizontally) a heal is walked over.</summary>
+        public double AutoPickupReach = 0.5;
+        /// <summary>How often each player is checked for heals at their feet (a 7 m/s run moves 0.35 m between checks).</summary>
+        public int AutoPickupEveryTicks = 3 * SimTime.Per60;
         /// <summary>Whoever dropped an item can't pick it back up for this long (no accidental double press).</summary>
         public int DropperLockTicks = 18 * SimTime.Per60;
         /// <summary>Dropped items land this far in front of you (or at your feet if that spot is blocked).</summary>
@@ -737,6 +745,38 @@ namespace Sculpt.Core
             p.SwapOut = b[held];
             p.Result = PickupResult.Swapped;
             return p;
+        }
+
+        /// <summary>
+        /// The heal a player is walking over that they would pick up without a press (see
+        /// <see cref="ItemConfig.AutoPickupHeals"/>): the nearest bandage or first-aid kit within reach of the body, not one
+        /// they dropped themselves, that tops up their stack or goes into a free slot (never a swap). -1 if none.
+        /// </summary>
+        public static int FindAutoPickup(in MotorState s, GroundItems items, int playerId, int tick, MovementConfig mc, in SlotPrefs prefs)
+        {
+            ItemConfig cfg = mc.Items;
+            if (!cfg.AutoPickupHeals || items == null || s.Dead) return -1;
+            double reach = mc.HalfWidth + cfg.AutoPickupReach;
+            double height = PlayerMovement.HeightOf(s, mc);
+            Vec3d feet = s.Position;
+            int best = -1;
+            double bestD = double.MaxValue;
+            for (int i = 0; i < items.Count; i++)
+            {
+                GroundItem g = items[i];
+                if (!Items.IsHeal(g.Kind) || g.DroppedBy == playerId) continue;
+                double dx = g.Position.X - feet.X, dz = g.Position.Z - feet.Z;
+                if (Math.Abs(dx) > reach || Math.Abs(dz) > reach) continue;
+                double dy = g.Position.Y - feet.Y;
+                if (dy < -0.6 || dy > height) continue;
+                double d = dx * dx + dz * dz;
+                if (d >= bestD) continue;
+                PickupPlan p = Plan(s, g, playerId, tick, cfg, prefs);
+                if (p.Result != PickupResult.Ok || p.Opens) continue;
+                best = g.Id;
+                bestD = d;
+            }
+            return best;
         }
 
         /// <summary>The server's pickup with the default slot preferences.</summary>

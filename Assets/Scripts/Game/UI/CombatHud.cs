@@ -213,11 +213,6 @@ namespace Sculpt.Game.UI
                 if (!ReferenceEquals(key, _doorKey)) { _doorKey = key; _openLine = key + "  Open door"; _shutLine = key + "  Close door"; }
                 HudDraw.Label(new Rect(0, h / 2f + 46, w, 22), _player.DoorTargetOpen ? _shutLine : _openLine, 14, HudDraw.Text, TextAnchor.MiddleCenter, true);
             }
-            else if (!s.Dead && _player.DropHold > 0f)
-            {
-                if (s.Hand.HeldItem != _dropItem || _dropLine == null) { _dropItem = s.Hand.HeldItem; _dropLine = "Dropping " + Items.Name(_dropItem) + "..."; }
-                HudDraw.Label(new Rect(0, h / 2f + 46, w, 22), _dropLine, 13, HudDraw.Dim, TextAnchor.MiddleCenter, true);
-            }
 
             // Damage dealt by the last hit, next to the crosshair.
             if (Sculpt.Game.Settings.ClientSettings.Current.DamageNumbers && Time.time - _view.HitTime < 0.5f)
@@ -257,8 +252,7 @@ namespace Sculpt.Game.UI
         private float _interactKeyAt = -1f;
         private (string, Item, Rarity, int, bool, bool, PickupResult, Item, Rarity) _pickKey;
         private bool _pickKeyValid;
-        private string _pickLine = "", _dropLine;
-        private Item _dropItem;
+        private string _pickLine = "";
 
         private string InteractKey()
         {
