@@ -160,12 +160,14 @@ namespace Sculpt.Core
 
         // ================================================================ build
 
-        /// <summary>Placements the build had to leave out (tests assert none).</summary>
-        public readonly List<string> Skipped = new List<string>();
+        /// <summary>Per build (BrBuild.Notes, never on this shared object: two map copies are built at once).</summary>
+        public sealed class Log { public readonly List<string> Skipped = new List<string>(); public bool Quiet; }
+
+        /// <summary>Placements the map template's build had to leave out (tests assert none).</summary>
+        public List<string> Skipped => BrMap.Template.Segments[8].Notes<Log>().Skipped;
 
         public override void Build(BrBuild b)
         {
-            Skipped.Clear();
             b.Nature.Groves = 5;
             b.Nature.LoneTrees = 14;
             b.Nature.RockGroups = 16;
@@ -184,12 +186,11 @@ namespace Sculpt.Core
 
         // ---------------------------------------------------------------- placement helpers
 
-        private bool _quiet;
-
-        private bool Skip(string what, string why)
+        private static bool Skip(BrBuild b, string what, string why)
         {
-            if (_quiet) return false;
-            Skipped.Add($"{what}: {why}");
+            Log log = b.Notes<Log>();
+            if (log.Quiet) return false;
+            log.Skipped.Add($"{what}: {why}");
             return false;
         }
 
@@ -199,8 +200,8 @@ namespace Sculpt.Core
             var r = new Rect2(x, z, x + w, z + d);
             bool inside = false;
             foreach (Rect2 t in Terraces) inside |= t.Contains(r.X0, r.Z0, 2) && t.Contains(r.X1, r.Z1, 2);
-            if (!inside) return Skip(what, $"{r} is not on a terrace");
-            if (!b.IsClear(r, street)) return Skip(what, $"{r} is not clear");
+            if (!inside) return Skip(b, what, $"{r} is not on a terrace");
+            if (!b.IsClear(r, street)) return Skip(b, what, $"{r} is not clear");
             return true;
         }
 
@@ -208,18 +209,18 @@ namespace Sculpt.Core
         private bool Footed(BrBuild b, string what, double x, double z, double w, double d, double apron, out double y, bool record = true)
         {
             y = double.NaN;
-            _quiet = !record;
+            b.Notes<Log>().Quiet = !record;
             var r = new Rect2(x, z, x + w, z + d);
-            if (!b.IsClear(r, Math.Max(apron, 2) + Cell) || b.InHome(r, 2)) return Skip(what, $"{r} is not clear");
+            if (!b.IsClear(r, Math.Max(apron, 2) + Cell) || b.InHome(r, 2)) return Skip(b, what, $"{r} is not clear");
             // The footing grows to put its apron's edges on the ground's vertices, so no ground cell straddles the edge.
             var f = new Rect2(Snap(x - apron, false) + apron, Snap(z - apron, false) + apron, Snap(x + w + apron, true) - apron, Snap(z + d + apron, true) - apron);
-            if (!b.FootAllowed(f.X0, f.Z0, f.X1, f.Z1, apron, out double lo, out double hi)) return Skip(what, "no level allowed");
+            if (!b.FootAllowed(f.X0, f.Z0, f.X1, f.Z1, apron, out double lo, out double hi)) return Skip(b, what, "no level allowed");
             double want = Math.Round(Math.Max(lo, Math.Min(hi, b.MeanNatural(x, z, x + w, z + d))) / 0.3) * 0.3;
             if (want < lo - 1e-9) want += 0.3;
             if (want > hi + 1e-9) want -= 0.3;
-            if (CarvesFace(f, apron, want)) return Skip(what, "its footing would carve the cliff");
-            if (!b.TryFoot(f.X0, f.Z0, f.X1, f.Z1, apron, out y, want)) return Skip(what, "footing refused");
-            if (Math.Abs(y - want) > 1e-6 && CarvesFace(f, apron, y)) return Skip(what, "its footing carves the cliff");
+            if (CarvesFace(f, apron, want)) return Skip(b, what, "its footing would carve the cliff");
+            if (!b.TryFoot(f.X0, f.Z0, f.X1, f.Z1, apron, out y, want)) return Skip(b, what, "footing refused");
+            if (Math.Abs(y - want) > 1e-6 && CarvesFace(f, apron, y)) return Skip(b, what, "its footing carves the cliff");
             return true;
         }
 
@@ -268,7 +269,7 @@ namespace Sculpt.Core
         private void Cover(BrBuild b, string what, double x, double y, double z, double length, bool alongX, int rows)
         {
             var r = alongX ? new Rect2(x, z, x + length, z + Col) : new Rect2(x, z, x + Col, z + length);
-            if (!b.IsClear(r, 0.8)) { Skip(what, $"{r} is not clear"); return; }
+            if (!b.IsClear(r, 0.8)) { Skip(b, what, $"{r} is not clear"); return; }
             b.Strip(new Vec3d(x, y, z), length, alongX, rows);
         }
 
@@ -289,12 +290,12 @@ namespace Sculpt.Core
                 double px = x + (k % 3 - 1) * 4 * (k == 0 ? 0 : 1), pz = z + (k / 3 - 1) * 4;
                 if (k == 0) pz = z;
                 if (!Footed(b, what, px - 1.5, pz - 1.5, 3, 3, 1.0, out double y, record: false)) continue;
-                _quiet = false;
+                b.Notes<Log>().Quiet = false;
                 b.Chest(new Vec3d(px, y, pz), yaw);
                 return;
             }
-            _quiet = false;
-            Skip(what, "no spot nearby takes a footing");
+            b.Notes<Log>().Quiet = false;
+            Skip(b, what, "no spot nearby takes a footing");
         }
 
         // ---------------------------------------------------------------- Hillgate (home POI)

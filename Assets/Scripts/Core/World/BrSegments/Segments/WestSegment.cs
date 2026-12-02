@@ -37,12 +37,24 @@ namespace Sculpt.Core
             (125, 800, 38, 13), (120, 500, 24, 9), (160, 494, 16, 5.5), (110, 570, 18, 6.5),
         };
 
-        // ---- What the tests check (filled by Build).
-        public readonly List<WestKit.SealedRoom> Sealed = new List<WestKit.SealedRoom>();
-        public readonly List<WestKit.Lookout> Lookouts = new List<WestKit.Lookout>();
-        public readonly List<WestKit.Span> Spans = new List<WestKit.Span>();
-        /// <summary>Where the POIs are walked to in the tests (feet).</summary>
-        public readonly List<(string Name, Vec3d At)> Goals = new List<(string, Vec3d)>();
+        // ---- What the tests check: one record per build (BrBuild.Notes), never on this shared object, because the server's
+        // and the client's copies of the map are built on two threads at once (these lists raced, 2026-12-02).
+        public sealed class Record
+        {
+            public readonly List<WestKit.SealedRoom> Sealed = new List<WestKit.SealedRoom>();
+            public readonly List<WestKit.Lookout> Lookouts = new List<WestKit.Lookout>();
+            public readonly List<WestKit.Span> Spans = new List<WestKit.Span>();
+            /// <summary>Where the POIs are walked to in the tests (feet).</summary>
+            public readonly List<(string Name, Vec3d At)> Goals = new List<(string, Vec3d)>();
+        }
+
+        private static Record R(BrBuild b) => b.Notes<Record>();
+        /// <summary>The record of the map template's build (for the tests).</summary>
+        private static Record Last => BrMap.Template.Segments[3].Notes<Record>();
+        public List<WestKit.SealedRoom> Sealed => Last.Sealed;
+        public List<WestKit.Lookout> Lookouts => Last.Lookouts;
+        public List<WestKit.Span> Spans => Last.Spans;
+        public List<(string Name, Vec3d At)> Goals => Last.Goals;
 
         public override double Ground(double x, double z)
         {
@@ -70,7 +82,7 @@ namespace Sculpt.Core
 
         public override void Build(BrBuild b)
         {
-            Sealed.Clear(); Lookouts.Clear(); Spans.Clear(); Goals.Clear();
+
             b.Nature.Groves = 5; b.Nature.LoneTrees = 30; b.Nature.RockGroups = 18; b.Nature.Bushes = 60;
             Home(b);
             Frames(b);
@@ -83,7 +95,7 @@ namespace Sculpt.Core
             Outskirts(b);
             ScatterCover(b);
             // Loot out on every scaffold bridge: worth the exposure.
-            foreach (WestKit.Span sp in Spans)
+            foreach (WestKit.Span sp in R(b).Spans)
             {
                 double cx = (sp.Deck.Min.X + sp.Deck.Max.X) / 2, cz = (sp.Deck.Min.Z + sp.Deck.Max.Z) / 2;
                 b.Chest(new Vec3d(cx, sp.Deck.Max.Y, cz), sp.AlongX ? 0 : Math.PI / 2);
@@ -138,8 +150,8 @@ namespace Sculpt.Core
             b.Chest(o, 2, 4, 0, Math.PI);
             b.Chest(o, 0, 4, 1, Math.PI / 2);
             b.Chest(o, 1, 2, 2, -Math.PI / 2);
-            Sealed.Add(new WestKit.SealedRoom { Building = o, Storey = 0, Cells = new[] { (2, 3), (2, 4) }, Name = "Site office safe room" });
-            Lookouts.Add(new WestKit.Lookout { At = new Vec3d(o.Cx(0) + Col + 3, o.Top, o.Cz(1) + Col + 3), Name = "Site office roof" });
+            R(b).Sealed.Add(new WestKit.SealedRoom { Building = o, Storey = 0, Cells = new[] { (2, 3), (2, 4) }, Name = "Site office safe room" });
+            R(b).Lookouts.Add(new WestKit.Lookout { At = new Vec3d(o.Cx(0) + Col + 3, o.Top, o.Cz(1) + Col + 3), Name = "Site office roof" });
 
             // Containers: two north of the yard, two south (one of each pair sealed).
             (double dx, double dz, bool door, int colour)[] boxes = { (-17, 20, false, 2), (-2, 22, true, 3), (-17, -26.6, true, 4), (-2, -28.6, false, 5) };
@@ -147,7 +159,7 @@ namespace Sculpt.Core
             {
                 double x = a.X + c.dx, z = a.Z + c.dz;
                 b.Foot(x, z, x + 2 * M + Col, z + M + Col, 2.2, y);
-                WestKit.Container(b, Sealed, x, y, z, true, c.door, c.colour);
+                WestKit.Container(b, R(b).Sealed, x, y, z, true, c.door, c.colour);
             }
             // The yard: stacked materials and two chests behind them.
             Crates(b, y, new (double, double, double, double, int)[]
@@ -160,7 +172,7 @@ namespace Sculpt.Core
             b.Chest(new Vec3d(a.X - 3, y, a.Z + 4), Math.PI);
             b.Chest(new Vec3d(a.X - 3, y, a.Z - 4), 0);
             b.Poi(HomePoiName, a, o.Bounds);
-            Goals.Add((HomePoiName, new Vec3d(a.X - 3, y, a.Z)));
+            R(b).Goals.Add((HomePoiName, new Vec3d(a.X - 3, y, a.Z)));
             b.Open(new Rect2(a.X - 40, a.Z - 40, a.X + 40, a.Z + 40));
         }
 
@@ -183,32 +195,32 @@ namespace Sculpt.Core
 
             b.Style = BrStyle.Concrete;
             b.Variant = 0;
-            var t1 = WestKit.FrameTower(b, Sealed, Lookouts, 200, y, 790, 3, 3, 10, 2, false, "Frame One");
+            var t1 = WestKit.FrameTower(b, R(b).Sealed, R(b).Lookouts, 200, y, 790, 3, 3, 10, 2, false, "Frame One");
             b.Variant = 1;
-            var t2 = WestKit.FrameTower(b, Sealed, Lookouts, 230, y, 790, 3, 3, 7, 2, true, "Frame Two");
+            var t2 = WestKit.FrameTower(b, R(b).Sealed, R(b).Lookouts, 230, y, 790, 3, 3, 7, 2, true, "Frame Two");
             b.Variant = 2;
-            var t3 = WestKit.FrameTower(b, Sealed, Lookouts, 300, y, 784, 3, 3, 9, 2, false, "Frame Three");
+            var t3 = WestKit.FrameTower(b, R(b).Sealed, R(b).Lookouts, 300, y, 784, 3, 3, 9, 2, false, "Frame Three");
             b.Variant = 3;
-            var t4 = WestKit.FrameTower(b, Sealed, Lookouts, 300, y, 742, 3, 3, 6, 2, false, "Frame Four");
+            var t4 = WestKit.FrameTower(b, R(b).Sealed, R(b).Lookouts, 300, y, 742, 3, 3, 6, 2, false, "Frame Four");
             b.Variant = 4;
-            var t5 = WestKit.FrameTower(b, Sealed, Lookouts, 340, y, 784, 4, 3, 10, 3, true, "Frame Five");
+            var t5 = WestKit.FrameTower(b, R(b).Sealed, R(b).Lookouts, 340, y, 784, 4, 3, 10, 3, true, "Frame Five");
 
             // Scaffold bridges (never onto a roof: the parapet is in the way).
             double z12 = t1.Cz(1) + Col + 1.5;
-            foreach (int s in new[] { 3, 6 }) Spans.Add(WestKit.Bridge(b, t1.Cx(3) + Col, z12, t2.X0, z12 + 3, y + s * SH, true, s == 6));
+            foreach (int s in new[] { 3, 6 }) R(b).Spans.Add(WestKit.Bridge(b, t1.Cx(3) + Col, z12, t2.X0, z12 + 3, y + s * SH, true, s == 6));
             double x43 = t4.Cx(1) + Col + 1.5;
-            foreach (int s in new[] { 3, 5 }) Spans.Add(WestKit.Bridge(b, x43, t4.Cz(3) + Col, x43 + 3, t3.Z0, y + s * SH, false, s == 5));
+            foreach (int s in new[] { 3, 5 }) R(b).Spans.Add(WestKit.Bridge(b, x43, t4.Cz(3) + Col, x43 + 3, t3.Z0, y + s * SH, false, s == 5));
             double z35 = t3.Cz(1) + Col + 1.5;
-            foreach (int s in new[] { 4, 8 }) Spans.Add(WestKit.Bridge(b, t3.Cx(3) + Col, z35, t5.X0, z35 + 3, y + s * SH, true, s == 4));
+            foreach (int s in new[] { 4, 8 }) R(b).Spans.Add(WestKit.Bridge(b, t3.Cx(3) + Col, z35, t5.X0, z35 + 3, y + s * SH, true, s == 4));
 
             // The yard: canteen, containers, the explosives store (C4 inside), a rebar yard, a concrete pour.
             b.Style = BrStyle.Timber; b.Variant = 2;
             BrKit.Terrace(b, 200, y, 724, 3, true, 1);
-            WestKit.Container(b, Sealed, 236, y, 722, true, true, 6);
-            WestKit.Container(b, Sealed, 236, y, 733, true, false, 7);
+            WestKit.Container(b, R(b).Sealed, 236, y, 722, true, true, 6);
+            WestKit.Container(b, R(b).Sealed, 236, y, 733, true, false, 7);
             b.Style = BrStyle.Industrial; b.Variant = 1;
             var store = BrKit.Shed(b, 380, y, 724);
-            Sealed.Add(new WestKit.SealedRoom { Building = store, Storey = 0, Cells = new[] { (0, 0) }, Name = "Explosives store" });
+            R(b).Sealed.Add(new WestKit.SealedRoom { Building = store, Storey = 0, Cells = new[] { (0, 0) }, Name = "Explosives store" });
             b.Item(Item.C4, 2, new Vec3d(store.X0 + Col + 1.5, y, store.Z0 + Col + 1.5));
             b.Item(Item.C4, 2, new Vec3d(store.X0 + Col + 4.5, y, store.Z0 + Col + 1.5));
             for (int k = 0; k < 4; k++) b.Strip(new Vec3d(330 + (k % 2) * 16, y, 724 + 5 * k), 12, true, 1); // rebar racks
@@ -231,7 +243,7 @@ namespace Sculpt.Core
             b.Item(Item.Grenade, 2, new Vec3d(t5.Cx(1) + Col + 3, t5.Top, t5.Cz(1) + Col + 1.5));
             b.Style = BrStyle.Concrete; b.Variant = 0;
             b.Poi("The Frames", new Vec3d(280, y, 770), t1.Bounds, t2.Bounds, t3.Bounds, t4.Bounds, t5.Bounds);
-            Goals.Add(("The Frames", new Vec3d(276, y, 745)));
+            R(b).Goals.Add(("The Frames", new Vec3d(276, y, 745)));
             b.Open(new Rect2(184, 714, 406, 824));
             b.Open(new Rect2(244, 824, 268, 858));
         }
@@ -251,15 +263,15 @@ namespace Sculpt.Core
             Rect2 p = Pit;
             // No footings in or near the pit (a footing's bank would fill or cut its faces): the floor is level already.
             b.Style = BrStyle.Concrete; b.Variant = 5;
-            var core = WestKit.FrameTower(b, Sealed, Lookouts, 324.4, floor, 512.4, 3, 3, 5, 1, true, "Phase Two core");
+            var core = WestKit.FrameTower(b, R(b).Sealed, R(b).Lookouts, 324.4, floor, 512.4, 3, 3, 5, 1, true, "Phase Two core");
             double bz = core.Cz(1) + Col + 1.5;
-            Spans.Add(WestKit.Bridge(b, p.X0 - 1.05, bz, core.X0, bz + 3, floor + 2 * SH, true, true));
+            R(b).Spans.Add(WestKit.Bridge(b, p.X0 - 1.05, bz, core.X0, bz + 3, floor + 2 * SH, true, true));
             b.Climb(new Aabb(new Vec3d(p.X0 - 3.45, rim, bz), new Vec3d(p.X0 - 1.05, floor + 2 * SH, bz + 3)), Dir.East, false);
             b.Climb(new Aabb(new Vec3d(350, floor, p.Z0), new Vec3d(353, rim, p.Z0 + 2 * PitDepth)), Dir.South, true);
             // The floor: a sealed locker, stacked materials.
             b.Style = BrStyle.Steel; b.Variant = 8;
             var locker = BrKit.Shed(b, 346, floor, 530);
-            Sealed.Add(new WestKit.SealedRoom { Building = locker, Storey = 0, Cells = new[] { (0, 0) }, Name = "Pit locker" });
+            R(b).Sealed.Add(new WestKit.SealedRoom { Building = locker, Storey = 0, Cells = new[] { (0, 0) }, Name = "Pit locker" });
             Crates(b, floor, new (double, double, double, double, int)[]
             {
                 (305, 535, 3, 1.5, 1), (318, 540, 1.5, 3, 1), (348, 518, 3, 1.5, 1), (305, 498, 1.5, 1.5, 2), (306.5, 498, 1.5, 3, 1),
@@ -279,10 +291,10 @@ namespace Sculpt.Core
             foreach (double sx in new[] { 310.0, 320.0, 330.0 })
             {
                 double sy = b.Foot(sx, 576, sx + M + Col, 576 + M + Col, 2.2, rim);
-                WestKit.Silo(b, Sealed, sx, sy, 576, 3);
+                WestKit.Silo(b, R(b).Sealed, sx, sy, 576, 3);
             }
             b.Poi("The Dig", new Vec3d(334, floor, 522), core.Bounds);
-            Goals.Add(("The Dig", new Vec3d(308, floor, 545)));
+            R(b).Goals.Add(("The Dig", new Vec3d(308, floor, 545)));
             b.Open(Pit.Grow(16));
         }
 
@@ -294,10 +306,10 @@ namespace Sculpt.Core
             b.Style = BrStyle.Plaster; b.Variant = 1;
             double w = 4 * M + Col, d = 3 * M + Col;
             double y1 = b.Foot(200, 488, 200 + w, 488 + d, 3);
-            var a1 = WestKit.Apartments(b, Sealed, Lookouts, 200, y1, 488, 7, 0, "Kestrel Court");
+            var a1 = WestKit.Apartments(b, R(b).Sealed, R(b).Lookouts, 200, y1, 488, 7, 0, "Kestrel Court");
             b.Style = BrStyle.Brick; b.Variant = 3;
             double y2 = b.Foot(200, 540, 200 + w, 540 + d, 3);
-            var a2 = WestKit.Apartments(b, Sealed, Lookouts, 200, y2, 540, 6, 1, "Heron Court");
+            var a2 = WestKit.Apartments(b, R(b).Sealed, R(b).Lookouts, 200, y2, 540, 6, 1, "Heron Court");
             // The courtyard between them.
             double cy = b.Foot(203, 512, 222, 535, 0.5);
             Crates(b, cy, new (double, double, double, double, int)[]
@@ -314,13 +326,13 @@ namespace Sculpt.Core
             double ty = b.Foot(266, 480, 266 + M + Col, 480 + d, 2.2);
             BrKit.Terrace(b, 266, ty, 480, 3, false, 2);
             double cy1 = b.Foot(266, 510, 266 + M + Col, 510 + 2 * M + Col, 2.2);
-            WestKit.Container(b, Sealed, 266, cy1, 510, false, true, 9);
+            WestKit.Container(b, R(b).Sealed, 266, cy1, 510, false, true, 9);
             double cy2 = b.Foot(266, 535, 266 + M + Col, 535 + 2 * M + Col, 2.2);
-            WestKit.Container(b, Sealed, 266, cy2, 535, false, false, 10);
+            WestKit.Container(b, R(b).Sealed, 266, cy2, 535, false, false, 10);
             b.Item(Item.Bandage, 2, new Vec3d(269, cy1, 509));
             b.Style = BrStyle.Brick; b.Variant = 0;
             b.Poi("Phase One", new Vec3d(212, y1, 524), a1.Bounds, a2.Bounds);
-            Goals.Add(("Phase One", new Vec3d(211, cy, 524)));
+            R(b).Goals.Add(("Phase One", new Vec3d(211, cy, 524)));
             b.Open(new Rect2(195, 484, 300, 565));
             b.Open(new Rect2(248, 447, 264, 607)); // the road from the south port to the compound
         }
@@ -336,9 +348,9 @@ namespace Sculpt.Core
             double y2 = b.Foot(338, 612, 338 + 4 * M + Col, 612 + 3 * M + Col, 3);
             var w2 = BrKit.Warehouse(b, 338, y2, 612);
             double cy1 = b.Foot(378, 670, 378 + 2 * M + Col, 670 + M + Col, 2.2);
-            WestKit.Container(b, Sealed, 378, cy1, 670, true, true, 11);
+            WestKit.Container(b, R(b).Sealed, 378, cy1, 670, true, true, 11);
             double cy2 = b.Foot(378, 625, 378 + 2 * M + Col, 625 + M + Col, 2.2);
-            WestKit.Container(b, Sealed, 378, cy2, 625, true, false, 12);
+            WestKit.Container(b, R(b).Sealed, 378, cy2, 625, true, false, 12);
             FootedCrates(b, new (double, double, double, double, int)[]
             {
                 (370, 640, 3, 1.5, 1), (373, 640, 1.5, 1.5, 2), (332, 640, 1.5, 3, 1), (370, 664, 3, 1.5, 1), (395, 665, 1.5, 3, 1),
@@ -346,7 +358,7 @@ namespace Sculpt.Core
             b.Chest(new Vec3d(386, cy1, 669), 0);
             b.Item(Item.Grenade, 2, new Vec3d(385, cy2, 632.5));
             b.Poi("Plant Hire", new Vec3d(352, y1, 650), w1.Bounds, w2.Bounds);
-            Goals.Add(("Plant Hire", new Vec3d(352, y1, 652)));
+            R(b).Goals.Add(("Plant Hire", new Vec3d(352, y1, 652)));
             b.Open(new Rect2(320, 642, 423.2, 664));
         }
 
@@ -361,7 +373,7 @@ namespace Sculpt.Core
             foreach (double x in new[] { 88.0, 97.6, 107.2 })
             {
                 double sy = b.Foot(x, 596, x + M + Col, 596 + M + Col, 2.2);
-                WestKit.Silo(b, Sealed, x, sy, 596, 4);
+                WestKit.Silo(b, R(b).Sealed, x, sy, 596, 4);
             }
             b.Style = BrStyle.Timber; b.Variant = 3;
             double ty = b.Foot(160, 590, 160 + 3 * M + Col, 590 + M + Col, 2.2);
@@ -371,7 +383,7 @@ namespace Sculpt.Core
             b.Item(Item.Grenade, 2, new Vec3d(152, y, 529));
             b.Style = BrStyle.Brick; b.Variant = 0;
             b.Poi("Batching Plant", new Vec3d(130, y, 540), w.Bounds);
-            Goals.Add(("Batching Plant", new Vec3d(150, y, 528)));
+            R(b).Goals.Add(("Batching Plant", new Vec3d(150, y, 528)));
         }
 
         // ---------------------------------------------------------------- Workers' Camp (north west, under Spoil Hill)
@@ -395,7 +407,7 @@ namespace Sculpt.Core
             foreach (var c in boxes)
             {
                 double y = b.Foot(c.x, c.z, c.x + 2 * M + Col, c.z + M + Col, 2.2);
-                WestKit.Container(b, Sealed, c.x, y, c.z, true, c.door, c.colour);
+                WestKit.Container(b, R(b).Sealed, c.x, y, c.z, true, c.door, c.colour);
             }
             Vec3d top = b.SpotChest(Hills[0].x, Hills[0].z, Math.PI);
             b.Item(Item.Grenade, 2, top + new Vec3d(1.2, 0, 0));
@@ -406,8 +418,8 @@ namespace Sculpt.Core
             b.Style = BrStyle.Brick; b.Variant = 0;
             b.Poi("Workers' Camp", new Vec3d(130, cy, 716));
             b.Poi("Spoil Hill", top);
-            Goals.Add(("Workers' Camp", new Vec3d(129, cy, 718.5)));
-            Goals.Add(("Spoil Hill", top + new Vec3d(0, 0, 1.6)));
+            R(b).Goals.Add(("Workers' Camp", new Vec3d(129, cy, 718.5)));
+            R(b).Goals.Add(("Spoil Hill", top + new Vec3d(0, 0, 1.6)));
         }
 
         // ---------------------------------------------------------------- the outskirts
@@ -428,7 +440,7 @@ namespace Sculpt.Core
             foreach (var c in boxes)
             {
                 double y = b.Foot(c.x, c.z, c.x + 2 * M + Col, c.z + M + Col, 2.2);
-                WestKit.Container(b, Sealed, c.x, y, c.z, true, c.door, c.colour);
+                WestKit.Container(b, R(b).Sealed, c.x, y, c.z, true, c.door, c.colour);
             }
             b.Style = BrStyle.Brick; b.Variant = 0;
         }
